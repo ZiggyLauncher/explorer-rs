@@ -1,4 +1,5 @@
 //! File system and Windows shell access. Anything slow runs off the UI thread and reports back as a `Msg`.
+use crate::copy;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
@@ -151,7 +152,7 @@ fn localized(path: &str) -> Option<String> {
 pub fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('\\') { format!("{dir}{name}") } else { format!("{dir}\\{name}") }
 }
-fn long(p: &str) -> String {
+pub fn long(p: &str) -> String {
     if p.starts_with("\\\\?\\") || p.starts_with("::") {
         p.into()
     } else if let Some(u) = p.strip_prefix("\\\\") {
@@ -549,6 +550,18 @@ pub enum Msg {
     Nav(Vec<NavItem>),
     Children { path: String, items: Vec<NavItem> },
     Info { loc: String, name: String, icon: i32 },
+    /// A copy or move job was started; the number is the clipboard state to clear after a cut.
+    Start(Arc<copy::Job>, u32),
+    /// A copy or move job changed state.
+    Job,
+    /// Hover text for the item under the pointer.
+    Tip { key: u32, text: String },
+    /// Size of a folder, sent repeatedly while counting.
+    Size { path: String, size: copy::Size },
+    /// Subfolders for the menu behind a breadcrumb.
+    Crumb { loc: String, items: Vec<NavItem> },
+    /// Free and total bytes of a drive.
+    Space { path: String, space: Option<(u64, u64)> },
     /// Select these names when the current folder next refreshes.
     Select(Vec<String>),
 }
@@ -871,6 +884,55 @@ fn is_cut(d: &IDataObject) -> bool {
         cut
     }
 }
+/// File system paths in a data object. Empty when it holds anything else.
+pub fn files(d: &IDataObject) -> Vec<String> {
+    unsafe {
+        let Ok(m) = d.GetData(&fmt(CF_HDROP.0)) else { return vec![] };
+        let h = HDROP(m.u.hGlobal.0);
+        let v = (0..DragQueryFileW(h, u32::MAX, None))
+            .map(|i| {
+                let mut b = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                DragQueryFileW(h, i, Some(&mut b));
+                from_buf(&b)
+            })
+            .collect();
+        ReleaseStgMedium(&m as *const _ as *mut _);
+        v
+    }
+}
+/// The text Explorer shows when the pointer rests on a file: type, size, date, dimensions...
+pub fn tip(tx: Tx, key: u32, path: String, name: Option<String>, dir: bool) {
+    sta(move || {
+        let mut v: Vec<String> = name.into_iter().collect();
+        if dir {
+            if let Ok(t) = std::fs::metadata(long(&path)).and_then(|m| m.created()) {
+                let t = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 / 100);
+                v.push(format!("Date created: {}", date(t + 116_444_736_000_000_000)));
+            }
+        } else {
+            let q = || -> Result<String> {
+                unsafe {
+                    let q: IQueryInfo = item(&path)?.BindToHandler(None, &BHID_SFUIObject)?;
+                    Ok(take(q.GetInfoTip(QITIPF_USESLOWTIP)?))
+                }
+            };
+            v.extend(q().unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+        }
+        tx.send(Msg::Tip { key, text: v.join("\n") });
+    });
+}
+pub fn load_crumb(tx: Tx, loc: String, hidden: bool) {
+    sta(move || {
+        let items = subfolders(&loc, hidden);
+        tx.send(Msg::Crumb { loc, items });
+    });
+}
+pub fn load_space(tx: Tx, path: String) {
+    std::thread::spawn(move || {
+        let space = free_space(&path);
+        tx.send(Msg::Space { path, space });
+    });
+}
 pub fn can_paste() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("Shell IDList Array"))).is_ok() }
 }
@@ -906,12 +968,14 @@ pub fn get_text() -> Option<String> {
 
 pub enum Op {
     Paste { to: String },
+    /// Hand items to Windows' own engine, which can ask for administrator rights: (from, target folder).
+    Windows { items: Vec<(String, String)>, mv: bool },
     Delete { paths: Vec<String>, permanent: bool },
     Rename { path: String, to: String },
     NewFolder { dir: String },
     NewFile { dir: String, ext: String },
 }
-/// Runs through IFileOperation, so progress, conflicts, elevation and the Recycle Bin are the system's own.
+/// Copies and moves use our own engine; the rest runs through IFileOperation, so elevation and the Recycle Bin are the system's own.
 pub fn run(tx: Tx, op: Op) {
     sta(move || unsafe {
         let _ = run_op(&tx, op);
@@ -955,9 +1019,22 @@ unsafe fn run_op(tx: &Tx, op: Op) -> Result<()> {
             Op::Paste { to } => {
                 let d = OleGetClipboard()?;
                 let mv = is_cut(&d);
+                let v = files(&d);
+                if copy::can(&v, &to) {
+                    let seq = if mv { GetClipboardSequenceNumber() } else { 0 };
+                    tx.send(Msg::Start(copy::start(tx.clone(), v, &to, mv), seq));
+                    return Ok(());
+                }
                 if paste(tx, &f, &d, mv, &to)? && mv {
                     let _ = OleSetClipboard(None);
                 }
+            }
+            Op::Windows { items, mv } => {
+                f.SetOperationFlags(undo)?;
+                for (from, to) in items {
+                    if mv { f.MoveItem(&dst(&from)?, &dst(&to)?, None, None)? } else { f.CopyItem(&dst(&from)?, &dst(&to)?, None, None)? }
+                }
+                f.PerformOperations()?;
             }
             Op::Delete { paths, permanent } => {
                 f.SetOperationFlags(if permanent { FOF_WANTNUKEWARNING } else { undo | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING })?;
@@ -1295,6 +1372,7 @@ mod tests {
             for (n, cut) in [("cut.txt", true), ("copy.txt", false)] {
                 let d = clip_object(&[s(a2.join(n))], cut).unwrap();
                 assert_eq!(is_cut(&d), cut, "{n}");
+                assert_eq!(files(&d), [s(a2.join(n))]);
                 let f: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
                 assert!(paste(&tx, &f, &d, is_cut(&d), &s(b2.clone())).unwrap());
             }

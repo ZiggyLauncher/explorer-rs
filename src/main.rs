@@ -1,9 +1,11 @@
 //! A fast, native re-creation of the Windows 11 File Explorer.
 #![windows_subsystem = "windows"]
+mod copy;
 mod gfx;
 mod shell;
 mod view;
 
+use copy::{Clash, Job, Phase};
 use gfx::*;
 use shell::{Col, Listing, Loader, Msg, NavItem, Op, Tx};
 use std::cell::{Cell, RefCell};
@@ -18,7 +20,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::ApplicationInstallationAndServicing::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardSequenceNumber};
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::*;
@@ -35,6 +37,10 @@ const T_CARET: usize = 1;
 const T_REFRESH: usize = 2;
 const T_SEARCH: usize = 3;
 const T_SUBMENU: usize = 4;
+const T_TIP: usize = 5;
+const T_JOBS: usize = 6;
+/// Columns in the speed graph.
+pub const GRAPH: usize = 82;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
@@ -76,6 +82,18 @@ pub enum Hit {
     Header(usize),
     HeaderSplit(usize),
     Fav(bool),
+    Job(usize, Act),
+}
+/// Buttons on a copy or move panel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Body,
+    Pause,
+    Cancel,
+    Say(Clash),
+    Retry,
+    Undo,
+    Close,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Cmd {
@@ -206,7 +224,36 @@ pub struct Menu {
     pub h: f32,
     pub scroll: f32,
 }
+/// A running or just finished copy or move, as the panel shows it.
+pub struct JobView {
+    pub job: Arc<Job>,
+    pub st: copy::Status,
+    /// Clipboard state to clear when a cut has been pasted.
+    cut: u32,
+    undoing: bool,
+    /// 0 = hidden, 1 = fully slid in.
+    pub show: f32,
+    /// Finished share, 0 to 1, and how fast it grows per second.
+    pub part: f32,
+    pub pace: f32,
+    pub rate: f32,
+    pub hist: [f32; GRAPH],
+    last: (Instant, f64, f32),
+    over: Option<Instant>,
+    /// Length of the undo list right after this job was added to it.
+    pub undo_at: usize,
+}
+struct Tip {
+    hwnd: HWND,
+    surf: Surf,
+}
+enum Undo {
+    Rename(String, String),
+    New(Vec<String>),
+    Moved(Vec<(String, String)>),
+}
 enum Modal {
+    Quit,
     Classic(String, Vec<String>),
     Drag(Vec<String>),
     Verb(String, Vec<String>, &'static str),
@@ -270,7 +317,24 @@ pub struct App {
     pub cut: HashSet<String>,
     pub can_paste: bool,
     pub drop_hi: Option<String>,
-    undo: Vec<(String, String)>,
+    undo: Vec<Undo>,
+    pub jobs: Vec<JobView>,
+    bar: Option<ITaskbarList3>,
+    /// 1 = close when the jobs are done, 2 = close as soon as they have stopped.
+    closing: u8,
+    /// Breadcrumb whose folder menu is loading.
+    crumb: String,
+    tip: Option<Tip>,
+    tip_key: u32,
+    tip_text: String,
+    /// Folder the open tip is about.
+    tip_dir: String,
+    tip_last: Option<Instant>,
+    pub sizes: HashMap<String, copy::Size>,
+    /// Folders being measured: for the tip and for the details pane.
+    pub sizing: RefCell<[String; 2]>,
+    pub size_key: [Arc<AtomicU32>; 2],
+    pub space: HashMap<String, (u64, u64)>,
     typed: (String, Option<Instant>),
     loader: Loader,
     pub tx: Tx,
@@ -386,6 +450,7 @@ impl App {
     }
     fn switched(&mut self) {
         self.edit = None;
+        self.tip_hide();
         // Results that arrived while the tab was in the background are not in the view yet.
         if self.tab().order.len() != self.tab().list.items.len() {
             self.reorder(false);
@@ -439,6 +504,8 @@ impl App {
     fn show(&mut self, loc: &str) {
         self.edit = None;
         self.hot = None;
+        self.tip_hide();
+        self.forget_sizes();
         let t = &mut self.tabs[self.cur];
         t.loc = loc.into();
         t.query.clear();
@@ -556,6 +623,36 @@ impl App {
                 Msg::Info { loc, name, icon } => {
                     self.names.insert(loc, (name, icon));
                     self.set_title();
+                }
+                Msg::Start(job, cut) => self.add_job(job, cut, false),
+                Msg::Job => self.jobs_tick(),
+                Msg::Tip { key, text } => {
+                    if key == self.tip_key {
+                        self.tip_text = text;
+                        self.tip_show();
+                    }
+                }
+                Msg::Size { path, size } => {
+                    let here = path == self.tip_dir;
+                    self.sizes.insert(path, size);
+                    if here && self.tip.is_some() {
+                        self.tip_show();
+                    }
+                }
+                Msg::Crumb { loc, items } => {
+                    // Clicking elsewhere in the meantime cancels the menu.
+                    let at = self.regions.borrow().iter().find(|q| q.1 == Hit::Chevron(loc.clone())).map(|q| q.0);
+                    if let Some(q) = at.filter(|_| self.crumb == loc) {
+                        self.crumb.clear();
+                        let icon = self.kinds.get(&shell::FOLDER).map_or(-1, |k| k.0);
+                        let items = items.into_iter().map(|n| item(&n.name, Ico::Sys(if n.icon < 0 { icon } else { n.icon }), Cmd::Go(n.path))).collect();
+                        self.popup(items, q.x, q.bottom() + 4.0, 32.0);
+                    }
+                }
+                Msg::Space { path, space } => {
+                    if let Some(s) = space {
+                        self.space.insert(path, s);
+                    }
                 }
                 Msg::Select(v) => {
                     self.t().want = v;
@@ -765,7 +862,7 @@ impl App {
                 let (path, old) = (self.tab().list.path(i), self.tab().list.name_str(i));
                 if !s.is_empty() && s != old {
                     let dir = path.rsplit_once('\\').map_or("", |p| p.0);
-                    self.undo.push((shell::join(dir, &s), old));
+                    self.undo.push(Undo::Rename(shell::join(dir, &s), old));
                     shell::run(self.tx.clone(), Op::Rename { path, to: s });
                 }
             }
@@ -802,6 +899,7 @@ impl App {
             Cmd::Forward => self.go_fwd(),
             Cmd::Up => self.go_up(),
             Cmd::Refresh => {
+                self.forget_sizes();
                 self.g.forget_thumbs();
                 self.icons.clear();
                 shell::load_nav(self.tx.clone());
@@ -872,8 +970,11 @@ impl App {
             }
             Cmd::Classic => self.modal = Some(Modal::Classic(here, paths)),
             Cmd::Undo => {
-                if let Some((path, to)) = self.undo.pop() {
-                    shell::run(self.tx.clone(), Op::Rename { path, to });
+                match self.undo.pop() {
+                    Some(Undo::Rename(path, to)) => shell::run(self.tx.clone(), Op::Rename { path, to }),
+                    Some(Undo::New(paths)) => shell::run(self.tx.clone(), Op::Delete { paths, permanent: false }),
+                    Some(Undo::Moved(v)) => self.add_job(copy::undo_move(self.tx.clone(), v), 0, true),
+                    None => {}
                 }
             }
             Cmd::SelectAll => self.select_all(|_| true),
@@ -946,6 +1047,250 @@ impl App {
             self.expand(&p);
         }
         self.redraw();
+    }
+
+    // ---------- copying and moving ----------
+
+    fn transfer(&mut self, paths: Vec<String>, to: &str, mv: bool) {
+        self.add_job(copy::start(self.tx.clone(), paths, to, mv), 0, false);
+    }
+    fn add_job(&mut self, job: Arc<Job>, cut: u32, undoing: bool) {
+        let st = job.status();
+        self.jobs.push(JobView { job, st, cut, undoing, show: 0.0, part: 0.0, pace: 0.0, rate: 0.0, hist: [0.0; GRAPH], last: (Instant::now(), 0.0, 0.0), over: None, undo_at: 0 });
+        self.timer(T_JOBS, 30);
+        self.jobs_tick();
+    }
+    fn jobs_tick(&mut self) {
+        let now = Instant::now();
+        let mut jobs = std::mem::take(&mut self.jobs);
+        let mut k = 0;
+        jobs.retain_mut(|v| {
+            let hovered = matches!(self.hover, Hit::Job(i, _) if i == k);
+            k += 1;
+            v.st = v.job.status();
+            let n = |a: &std::sync::atomic::AtomicU64| a.load(SeqCst) as f64;
+            let (bytes, total) = (n(&v.job.bytes), n(&v.job.total));
+            // Every file also costs time of its own, about as much as 64 KB of data.
+            let (done, all) = (bytes + n(&v.job.files) * 65536.0, total + n(&v.job.count) * 65536.0);
+            v.part = if all > 0.0 { (done / all).min(1.0) as f32 } else { 0.0 };
+            let dt = (now - v.last.0).as_secs_f64();
+            if dt >= 0.1 {
+                let (rate, pace) = (((bytes - v.last.1) / dt).max(0.0) as f32, ((v.part - v.last.2) / dt as f32).max(0.0));
+                let mix = |old: f32, new: f32, k: f32| if old == 0.0 { new } else { old + (new - old) * k };
+                (v.rate, v.pace) = (mix(v.rate, rate, 0.35), mix(v.pace, pace, 0.2));
+                let col = |p: f32| ((p * GRAPH as f32) as usize).min(GRAPH - 1);
+                let (a, b) = (col(v.last.2), col(v.part));
+                v.hist[a.min(b)..=b].fill(v.rate);
+                v.last = (now, bytes, v.part);
+            }
+            let ask = v.st.phase == Phase::Ask;
+            let want = v.job.began.elapsed().as_millis() > 400 && v.over.is_none() || ask || v.st.failed > 0 || v.show > 0.0;
+            if want {
+                v.show = (v.show + 0.2).min(1.0);
+            }
+            if v.st.phase == Phase::Done && v.over.is_none() {
+                v.over = Some(now);
+                self.job_done(v);
+            }
+            match v.over {
+                Some(_) if v.st.failed > 0 => true,
+                Some(_) if v.show == 0.0 || v.job.cancelled() => false,
+                Some(t) => hovered || t.elapsed().as_secs() < 5,
+                None => true,
+            }
+        });
+        jobs.append(&mut self.jobs);
+        self.jobs = jobs;
+        self.taskbar();
+        if self.jobs.iter().any(|v| v.show > 0.0) {
+            self.redraw();
+        }
+        if self.jobs.is_empty() {
+            self.stop(T_JOBS);
+            self.redraw();
+        }
+        if self.closing > 0 {
+            let stuck = self.jobs.iter().any(|v| v.st.phase == Phase::Ask || v.st.failed > 0 && !v.job.cancelled());
+            unsafe {
+                if stuck && self.closing == 1 {
+                    // There is something to answer or to read, so come back.
+                    self.closing = 0;
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                } else if self.jobs.iter().all(|v| v.over.is_some()) {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+    fn job_done(&mut self, v: &mut JobView) {
+        let made = v.job.undo();
+        let loc = self.tab().loc.trim_end_matches('\\').to_lowercase();
+        let new: Vec<String> = made.iter().filter_map(|m| m.1.rsplit_once('\\')).filter(|p| p.0.to_lowercase() == loc).map(|p| p.1.into()).collect();
+        if !new.is_empty() && self.tab().query.is_empty() {
+            self.t().want = new;
+            self.timer(T_REFRESH, 30);
+        }
+        if !made.is_empty() && !v.undoing {
+            self.undo.push(if v.job.mv { Undo::Moved(made) } else { Undo::New(made.into_iter().map(|m| m.1).collect()) });
+            v.undo_at = self.undo.len();
+        }
+        unsafe {
+            if v.cut != 0 && v.st.failed == 0 && !v.job.cancelled() && GetClipboardSequenceNumber() == v.cut {
+                let _ = OleSetClipboard(None);
+                self.cut.clear();
+            }
+        }
+    }
+    fn job_act(&mut self, k: usize, act: Act) {
+        let Some(v) = self.jobs.get(k) else { return };
+        let job = v.job.clone();
+        match act {
+            Act::Body => return,
+            Act::Pause => job.set_pause(!job.paused()),
+            Act::Cancel => job.cancel(),
+            Act::Say(how) => job.answer(how),
+            Act::Retry => {
+                shell::run(self.tx.clone(), Op::Windows { items: job.failures(), mv: job.mv });
+                self.jobs.remove(k);
+            }
+            Act::Undo => {
+                let last = v.undo_at == self.undo.len();
+                self.jobs.remove(k);
+                if last {
+                    self.exec(Cmd::Undo);
+                }
+            }
+            Act::Close => drop(self.jobs.remove(k)),
+        }
+        self.jobs_tick();
+    }
+    /// Progress on the taskbar button.
+    fn taskbar(&mut self) {
+        let live: Vec<&JobView> = self.jobs.iter().filter(|v| v.show > 0.0 && v.over.is_none()).collect();
+        if live.is_empty() && self.bar.is_none() {
+            return;
+        }
+        let part = live.iter().map(|v| v.part).sum::<f32>() / live.len().max(1) as f32;
+        let state = if live.is_empty() {
+            TBPF_NOPROGRESS
+        } else if live.iter().any(|v| v.st.phase == Phase::Ask) {
+            TBPF_ERROR
+        } else if live.iter().all(|v| v.job.paused()) {
+            TBPF_PAUSED
+        } else {
+            TBPF_NORMAL
+        };
+        let done = live.is_empty();
+        unsafe {
+            if self.bar.is_none() {
+                self.bar = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
+            }
+            if let Some(b) = &self.bar {
+                let _ = b.SetProgressState(self.hwnd, state);
+                if !done {
+                    let _ = b.SetProgressValue(self.hwnd, (part * 1000.0) as u64, 1000);
+                }
+            }
+        }
+        if done {
+            self.bar = None;
+        }
+    }
+    /// False when files are still being copied and the user has to decide first.
+    fn may_close(&mut self) -> bool {
+        let busy = self.jobs.iter().any(|v| v.st.phase != Phase::Done);
+        if busy && self.closing == 0 {
+            self.modal = Some(Modal::Quit);
+        }
+        !busy
+    }
+
+    // ---------- hover text ----------
+
+    fn tip_hide(&mut self) {
+        self.stop(T_TIP);
+        self.tip_key += 1;
+        if !std::mem::take(&mut self.tip_dir).is_empty() {
+            self.stop_sizing(0);
+        }
+        if let Some(t) = self.tip.take() {
+            self.tip_last = Some(Instant::now());
+            unsafe {
+                let _ = DestroyWindow(t.hwnd);
+            }
+        }
+    }
+    /// The pointer is over something else now. Moving from one tip to the next is quick.
+    fn tip_soon(&mut self) {
+        self.tip_hide();
+        let quick = self.tip_last.is_some_and(|t| t.elapsed().as_millis() < 400);
+        self.timer(T_TIP, if quick { 120 } else { 500 });
+    }
+    fn tip_due(&mut self) {
+        self.stop(T_TIP);
+        if self.drag != Drag::None || self.down != Hit::None || !self.menus.is_empty() || matches!(&self.edit, Some(e) if matches!(e.kind, EditKind::Rename(_))) {
+            return;
+        }
+        if self.hover != Hit::Files {
+            self.tip_text = self.hint(&self.hover).unwrap_or_default();
+            return self.tip_show();
+        }
+        let t = self.tab();
+        let Some(&i) = self.hot.and_then(|p| t.order.get(p)) else { return };
+        let i = i as usize;
+        let path = t.list.path(i);
+        let dir = t.list.items[i].is_dir() && path.len() > 3 && !path.starts_with("::");
+        shell::tip(self.tx.clone(), self.tip_key, path.clone(), self.cut_name(t, i), dir);
+        if dir {
+            self.want_size(0, &path);
+            self.tip_dir = path;
+        }
+    }
+    fn tip_show(&mut self) {
+        let mut text = self.tip_text.clone();
+        if let Some(s) = self.sizes.get(&self.tip_dir) {
+            text += &format!("\nSize: {}\nContains: {}", size_text(s), contents_text(s));
+        }
+        if text.is_empty() {
+            return;
+        }
+        let (tw, th) = self.g.measure(&text, F::L12W, 380.0);
+        let (w, h) = (tw.ceil() + 18.0, th.ceil() + 13.0);
+        let (pw, ph) = ((w * self.scale).ceil() as i32, (h * self.scale).ceil() as i32);
+        unsafe {
+            if let Some(t) = &self.tip {
+                let _ = SetWindowPos(t.hwnd, None, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+                let below = at.y + (20.0 * self.scale) as i32;
+                let y = if below + ph > mi.rcMonitor.bottom { at.y - ph - 6 } else { below };
+                let x = at.x.min(mi.rcMonitor.right - pw);
+                let Ok(hwnd) = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, w!("ExplorerRsMenu"), w!("tip"), WS_POPUP, x, y, pw, ph, Some(self.hwnd), None, None, None) else { return };
+                attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL.0);
+                attr(hwnd, DWMWA_BORDER_COLOR, self.pal.menu_edge_ref as i32);
+                let Ok(surf) = self.g.surface(hwnd, pw as u32, ph as u32) else {
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                };
+                self.tip = Some(Tip { hwnd, surf });
+            }
+            let Some(mut t) = self.tip.take() else { return };
+            if self.g.begin(&mut t.surf, pw as u32, ph as u32, self.scale).is_ok() {
+                self.draw_tip(&text, w, h);
+                let _ = self.g.end(&t.surf);
+            }
+            let _ = ShowWindow(t.hwnd, SW_SHOWNOACTIVATE);
+            self.tip = Some(t);
+        }
+    }
+    fn forget_sizes(&mut self) {
+        self.stop_sizing(0);
+        self.stop_sizing(1);
+        self.sizes.clear();
+        self.asked.borrow_mut().retain(|a| !a.starts_with("space:"));
     }
 
     // ---------- menus ----------
@@ -1183,12 +1528,15 @@ impl App {
                 if h != self.hover || hot != self.hot {
                     self.hover = h;
                     self.hot = hot;
+                    self.tip_soon();
                     self.redraw();
                 }
             }
         }
     }
     fn left_down(&mut self, x: f32, y: f32, double: bool) {
+        self.tip_hide();
+        self.crumb.clear();
         if !self.menus.is_empty() {
             self.close_menus(0);
             return;
@@ -1306,12 +1654,8 @@ impl App {
             Hit::NewTab => self.new_tab(shell::HOME, true),
             Hit::Crumb(l) => self.go(&l),
             Hit::Chevron(l) => {
-                let at = self.regions.borrow().iter().find(|q| q.1 == Hit::Chevron(l.clone())).map(|q| q.0);
-                let icon = self.kinds.get(&shell::FOLDER).map_or(-1, |k| k.0);
-                let items = shell::subfolders(&l, self.show_hidden).into_iter().map(|n| item(&n.name, Ico::Sys(if n.icon < 0 { icon } else { n.icon }), Cmd::Go(n.path))).collect();
-                if let Some(q) = at {
-                    self.popup(items, q.x, q.bottom() + 4.0, 32.0);
-                }
+                shell::load_crumb(self.tx.clone(), l.clone(), self.show_hidden);
+                self.crumb = l;
             }
             Hit::SearchGo => self.edit_search(),
             Hit::Cmd(c) => {
@@ -1332,6 +1676,7 @@ impl App {
                 self.reorder(false);
             }
             Hit::Fav(f) => self.favs = f,
+            Hit::Job(k, act) => self.job_act(k, act),
             Hit::Min | Hit::Max | Hit::Close => self.caption(down),
             _ => {}
         }
@@ -1348,6 +1693,7 @@ impl App {
         }
     }
     fn right_up(&mut self, x: f32, y: f32) {
+        self.tip_hide();
         self.commit_edit(false);
         self.close_menus(0);
         match self.hit(x, y) {
@@ -1390,6 +1736,7 @@ impl App {
         }
     }
     fn wheel(&mut self, x: f32, y: f32, d: f32) {
+        self.tip_hide();
         self.close_menus(0);
         if ctrl() {
             let i = VIEWS.iter().position(|&v| v == self.tab().view).unwrap();
@@ -1418,6 +1765,7 @@ impl App {
     // ---------- keyboard ----------
 
     fn key_down(&mut self, vk: VIRTUAL_KEY, alt: bool) -> bool {
+        self.tip_hide();
         if !self.menus.is_empty() {
             self.menu_key(vk);
             return true;
@@ -1672,6 +2020,8 @@ impl App {
         self.wants.borrow_mut().clear();
         let ok = self.g.begin(&mut s, self.size.0, self.size.1, self.scale).and_then(|_| {
             self.render();
+            #[cfg(debug_assertions)]
+            FRAMES.with_borrow_mut(|f| f.push((now, now.elapsed().as_secs_f32() * 1000.0)));
             self.g.end(&s)
         });
         #[cfg(debug_assertions)]
@@ -1710,6 +2060,26 @@ impl App {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Start and drawing time (without waiting for the display) of every frame.
+    static FRAMES: RefCell<Vec<(Instant, f32)>> = const { RefCell::new(vec![]) };
+}
+/// Prints how smooth the frames since the last call were.
+#[cfg(debug_assertions)]
+fn frame_stats() {
+    FRAMES.with_borrow_mut(|f| {
+        let f = std::mem::take(f);
+        let top = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            let at = |k: f32| v.get(((v.len() as f32 * k) as usize).min(v.len().max(1) - 1)).copied().unwrap_or(0.0);
+            format!("median {:.1}  95% {:.1}  worst {:.1} ms", at(0.5), at(0.95), at(1.0))
+        };
+        // Gaps of more than 60 ms are pauses between animations, not slow frames.
+        let gaps: Vec<f32> = f.windows(2).map(|w| (w[1].0 - w[0].0).as_secs_f32() * 1000.0).filter(|g| *g < 60.0).collect();
+        eprintln!("frames {}: drawing {} | frame to frame {}", f.len(), top(f.iter().map(|x| x.1).collect()), top(gaps));
+    });
+}
 fn new_window(loc: &str) {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg(loc).spawn();
@@ -1774,6 +2144,8 @@ struct Dropper {
     /// The shell's own drop target for the folder under the pointer.
     over: RefCell<(String, Option<IDropTarget>)>,
     helper: Option<IDropTargetHelper>,
+    /// Dragging with the right button: the shell shows its "Copy here / Move here" menu.
+    right: Cell<bool>,
 }
 thread_local! {
     /// Folder that our own running drag started in.
@@ -1821,6 +2193,7 @@ impl Dropper {
 impl IDropTarget_Impl for Dropper_Impl {
     fn DragEnter(&self, d: Ref<'_, IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, eff: *mut DROPEFFECT) -> Result<()> {
         *self.data.borrow_mut() = d.cloned();
+        self.right.set(keys.contains(MK_RBUTTON));
         self.update(keys, pt, eff);
         if let (Some(h), Some(d)) = (&self.helper, &*self.data.borrow()) {
             unsafe {
@@ -1860,13 +2233,28 @@ impl IDropTarget_Impl for Dropper_Impl {
             if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
                 let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, *eff);
             }
-            let t = self.over.take().1;
-            match (t, d.as_ref()) {
-                (Some(t), Some(d)) if *eff != DROPEFFECT_NONE => t.Drop(d, keys, *pt, eff)?,
-                (Some(t), _) => {
+            let (loc, t) = self.over.take();
+            let v = d.as_ref().map(shell::files).unwrap_or_default();
+            // Archivers drag files from a temporary folder that they empty right after the drop.
+            let temp = std::env::temp_dir().to_string_lossy().to_lowercase();
+            let safe = SOURCE.with_borrow(|s| !s.is_empty()) || !v.iter().any(|p| p.to_lowercase().starts_with(&temp));
+            let e = *eff;
+            if !self.right.get() && safe && (e == DROPEFFECT_COPY || e == DROPEFFECT_MOVE) && copy::can(&v, &loc) {
+                if let Some(t) = t {
                     let _ = t.DragLeave();
                 }
-                _ => {}
+                with(|a| a.transfer(v, &loc, e == DROPEFFECT_MOVE));
+                if e == DROPEFFECT_MOVE {
+                    *eff = DROPEFFECT_NONE; // We remove the originals; the source must not.
+                }
+            } else {
+                match (t, d.as_ref()) {
+                    (Some(t), Some(d)) if *eff != DROPEFFECT_NONE => t.Drop(d, keys, *pt, eff)?,
+                    (Some(t), _) => {
+                        let _ = t.DragLeave();
+                    }
+                    _ => {}
+                }
             }
         }
         self.data.take();
@@ -1881,6 +2269,45 @@ impl IDropTarget_Impl for Dropper_Impl {
 /// Shell UI that pumps its own messages. Runs with nothing borrowed so painting keeps working.
 fn run_modal(hwnd: HWND, m: Modal) {
     match m {
+        Modal::Quit => {
+            let label = |id, s: &'static HSTRING| TASKDIALOG_BUTTON { nButtonID: id, pszButtonText: PCWSTR(s.as_ptr()) };
+            let b = [label(101, h!("Finish in the background, then close")), label(102, h!("Stop copying and close"))];
+            let c = TASKDIALOGCONFIG {
+                cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+                hwndParent: hwnd,
+                dwFlags: TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+                dwCommonButtons: TDCBF_CANCEL_BUTTON,
+                pszWindowTitle: w!("File Explorer"),
+                pszMainInstruction: w!("Files are still being copied or moved"),
+                cButtons: 2,
+                pButtons: b.as_ptr(),
+                nDefaultButton: 101,
+                ..Default::default()
+            };
+            let mut id = 0;
+            unsafe {
+                // Only in version 6 of the library, which main() activates; linking to it directly would stop the app from starting.
+                type Show = extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+                if let Ok(l) = LoadLibraryW(w!("comctl32.dll"))
+                    && let Some(f) = GetProcAddress(l, s!("TaskDialogIndirect"))
+                {
+                    let f: Show = std::mem::transmute(f);
+                    let _ = f(&c, &mut id, std::ptr::null_mut(), std::ptr::null_mut());
+                }
+            }
+            if id == 101 || id == 102 {
+                with(|a| {
+                    a.closing = (id - 100) as u8;
+                    if id == 102 {
+                        a.jobs.iter().for_each(|v| v.job.cancel());
+                    }
+                    a.timer(T_JOBS, 30);
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                });
+            }
+        }
         Modal::Classic(dir, paths) => {
             let mut p = POINT::default();
             unsafe {
@@ -1932,6 +2359,8 @@ extern "system" fn menu_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
     };
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // Tips let the mouse through.
+        WM_NCHITTEST if with(|a| a.menus.iter().all(|m| m.hwnd != hwnd)) == Some(true) => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEMOVE => on(&mut |a, i, x, y| a.menu_move(i, x, y)),
         WM_LBUTTONUP | WM_RBUTTONUP => on(&mut |a, i, x, y| {
             a.menu_move(i, x, y);
@@ -1996,15 +2425,34 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if a.hover != h || a.hot.is_some() {
                     a.hover = h;
                     a.hot = None;
+                    a.tip_soon();
                     a.redraw();
                 }
                 track(hwnd, TME_LEAVE | TME_NONCLIENT);
             });
             def()
         }
+        // For driving the window from a script: EXPLORER_RS_JOB is "copy|target folder|item|item...".
+        #[cfg(debug_assertions)]
+        0x8063 => {
+            let v: Vec<String> = std::env::var("EXPLORER_RS_JOB").unwrap_or_default().split('|').map(String::from).collect();
+            with(|a| a.transfer(v[2..].to_vec(), &v[1], v[0] == "move"));
+            zero
+        }
+        #[cfg(debug_assertions)]
+        0x8064 => {
+            frame_stats();
+            zero
+        }
+        #[cfg(debug_assertions)]
+        WM_MOUSELEAVE if std::env::var_os("EXPLORER_RS_JOB").is_some() => zero,
+        // The script marks its own moves, so the real pointer does not get in the way.
+        #[cfg(debug_assertions)]
+        WM_MOUSEMOVE if w.0 & 0x8000 == 0 && std::env::var_os("EXPLORER_RS_JOB").is_some() => zero,
         WM_NCMOUSELEAVE | WM_MOUSELEAVE => {
             with(|a| {
                 a.tracking = false;
+                a.tip_hide();
                 if a.hover != Hit::None && a.drag == Drag::None {
                     a.hover = Hit::None;
                     a.hot = None;
@@ -2080,6 +2528,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             with(|a| {
                 a.active = on;
                 if !on {
+                    a.tip_hide();
                     a.close_menus(0);
                     let rename = a.edit.as_ref().is_some_and(|e| matches!(e.kind, EditKind::Rename(_)));
                     if rename {
@@ -2142,6 +2591,8 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     a.start_search();
                 }
                 T_SUBMENU => a.submenu(),
+                T_TIP => a.tip_due(),
+                T_JOBS => a.jobs_tick(),
                 _ => {}
             });
             zero
@@ -2235,6 +2686,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 Some(m) if unsafe { m.HandleMenuMsg2(msg, w, l, Some(&mut out)) }.is_ok() => out,
                 _ => def(),
             }
+        }
+        WM_CLOSE => {
+            if with(|a| a.may_close()) == Some(false) { zero } else { def() }
         }
         WM_DESTROY => {
             unsafe {
@@ -2368,6 +2822,19 @@ fn main() -> Result<()> {
             can_paste: shell::can_paste(),
             drop_hi: None,
             undo: vec![],
+            jobs: vec![],
+            bar: None,
+            closing: 0,
+            crumb: String::new(),
+            tip: None,
+            tip_key: 0,
+            tip_text: String::new(),
+            tip_dir: String::new(),
+            tip_last: None,
+            sizes: HashMap::new(),
+            sizing: Default::default(),
+            size_key: Default::default(),
+            space: HashMap::new(),
             typed: (String::new(), None),
             loader: Loader::start(tx.clone()),
             tx,
@@ -2382,7 +2849,7 @@ fn main() -> Result<()> {
         app.new_tab(arg.as_deref().unwrap_or(shell::HOME), true);
         APP.set(Some(app));
         let _ = AddClipboardFormatListener(hwnd);
-        let d: IDropTarget = Dropper { hwnd, data: Default::default(), over: Default::default(), helper: drop_helper }.into();
+        let d: IDropTarget = Dropper { hwnd, data: Default::default(), over: Default::default(), helper: drop_helper, right: Default::default() }.into();
         let _ = RegisterDragDrop(hwnd, &d);
         let _ = ShowWindow(hwnd, if set("Max") == Some(1) { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
 

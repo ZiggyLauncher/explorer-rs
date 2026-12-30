@@ -1,6 +1,8 @@
 //! Direct2D drawing on a DirectComposition swap chain. All coordinates are DIPs.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::hash::{Hash, Hasher};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -98,6 +100,8 @@ pub struct Gfx {
     thumb_bytes: Cell<usize>,
     frame: Cell<u64>,
     buf: RefCell<Vec<u16>>,
+    /// Finished text layouts by (text, style, width, height), with the frame that last used them.
+    texts: RefCell<HashMap<(u64, u8, u32, u32), (IDWriteTextLayout, u64)>>,
     pub scale: Cell<f32>,
 }
 pub struct Surf {
@@ -219,6 +223,7 @@ impl Gfx {
                 thumb_bytes: Cell::new(0),
                 frame: Cell::new(0),
                 buf: Default::default(),
+                texts: Default::default(),
                 scale: Cell::new(1.0),
             })
         }
@@ -234,7 +239,7 @@ impl Gfx {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3, // With two, one frame in twenty came too late for the display.
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -262,8 +267,14 @@ impl Gfx {
                 let back: IDXGISurface = s.sc.GetBuffer(0)?;
                 s.bmp = Some(self.dc.CreateBitmapFromDxgiSurface(&back, Some(&props(true)))?);
             }
-            self.scale.set(scale);
+            if self.scale.replace(scale) != scale {
+                self.texts.borrow_mut().clear();
+            }
             self.frame.set(self.frame.get() + 1);
+            if self.texts.borrow().len() > 4000 {
+                let old = self.frame.get().saturating_sub(3);
+                self.texts.borrow_mut().retain(|_, t| t.1 >= old);
+            }
             self.dc.SetTarget(s.bmp.as_ref().unwrap());
             self.dc.SetDpi(96.0 * scale, 96.0 * scale);
             self.dc.BeginDraw();
@@ -438,10 +449,21 @@ impl Gfx {
         if a.w <= 0.0 || s.is_empty() {
             return;
         }
-        let (aa, mode) = if f == F::N12 { (D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_MEASURING_MODE_NATURAL) } else if f.list() { (D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_MEASURING_MODE_GDI_NATURAL) } else { (D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_MEASURING_MODE_NATURAL) };
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        let mut cache = self.texts.borrow_mut();
+        // Measuring and wrapping text is the slowest part of a frame, so it is done once per text.
+        let l = match cache.entry((h.finish(), f as u8, a.w.to_bits(), a.h.to_bits())) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let Ok(l) = self.layout(s, f, a.w, a.h) else { return };
+                e.insert((l, 0))
+            }
+        };
+        l.1 = self.frame.get();
         unsafe {
-            self.dc.SetTextAntialiasMode(aa);
-            self.dc.DrawText(s, &self.fmts[f as usize], &a.d2(), self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, mode)
+            self.dc.SetTextAntialiasMode(if f == F::N12 || f.list() { D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
+            self.dc.DrawTextLayout(v2(a.x, a.y), &l.0, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
     /// Icon glyph centred on (cx, cy).

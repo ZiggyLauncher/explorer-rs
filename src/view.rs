@@ -1,7 +1,9 @@
 //! Layout, drawing and menu contents. Sizes were measured from the real Explorer (in DIPs).
 use crate::shell::{self, Col, Req};
-use crate::{App, COLS, Cmd, Edit, EditKind, F, Group, Hit, Ico, Item, Menu, R, Tab, VIEWS, View, fade, r};
+use crate::copy::{Clash, Phase, Size, measure};
+use crate::{Act, App, COLS, Cmd, Edit, EditKind, F, GRAPH, Group, Hit, Ico, Item, JobView, Menu, R, Tab, VIEWS, View, fade, r};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering::SeqCst;
 
 pub const TOP: f32 = 136.0;
 const BAR: f32 = 40.8;
@@ -773,6 +775,7 @@ impl App {
             self.draw_details();
         }
         self.draw_status();
+        self.draw_jobs();
     }
     fn draw_tabs(&self) {
         let (g, p) = (&self.g, self.pal);
@@ -1282,7 +1285,7 @@ impl App {
             View::Tiles => {
                 self.picture(t, i, r(q.x + 6.0, q.y + 6.0, 48.0, 48.0), a);
                 let x = q.x + 62.0;
-                let drive = if t.loc == shell::THIS_PC { shell::free_space(&t.list.path(i)).filter(|s| s.1 > 0) } else { None };
+                let drive = if t.loc == shell::THIS_PC { self.space_of(&t.list.path(i)).filter(|s| s.1 > 0) } else { None };
                 label(F::N12, r(x, q.y + if drive.is_some() { 4.0 } else { 8.0 }, q.w - 68.0, 16.0));
                 match drive {
                     Some((free, total)) => {
@@ -1342,7 +1345,14 @@ impl App {
             let dir = path.rsplit_once('\\').map_or("", |d| d.0).to_string();
             let mut rows = vec![("Type", self.type_of(t, i))];
             if !e.is_dir() {
+                self.stop_sizing(1);
                 rows.push(("Size", shell::size_short(e.size)));
+            } else if path.len() > 3 && !path.starts_with("::") {
+                self.want_size(1, &path);
+                if let Some(s) = self.sizes.get(&path) {
+                    rows.push(("Size", size_text(s)));
+                    rows.push(("Contains", contents_text(s)));
+                }
             }
             rows.push(("File location", dir));
             rows.push(("Date modified", shell::date(e.time)));
@@ -1353,6 +1363,7 @@ impl App {
                 y += h + 30.0;
             }
         } else {
+            self.stop_sizing(1);
             g.icon(self.loc_icon(&t.loc), q.x + (q.w - 96.0) / 2.0, y, 96.0, 1.0);
             y += 112.0;
             let s = if t.nsel > 1 { format!("{} items selected", t.nsel) } else { format!("{} ({} items)", self.title(&t.loc), t.order.len()) };
@@ -1362,6 +1373,203 @@ impl App {
             g.text(&hint, F::L12W, r(x, y, w, 60.0), p.sub);
         }
         g.unclip();
+    }
+    // ---------- folder and drive sizes ----------
+
+    pub fn stop_sizing(&self, slot: usize) {
+        if !std::mem::take(&mut self.sizing.borrow_mut()[slot]).is_empty() {
+            self.size_key[slot].fetch_add(1, SeqCst);
+        }
+    }
+    /// Start adding up a folder unless that is done or running already.
+    pub fn want_size(&self, slot: usize, path: &str) {
+        if self.sizes.get(path).is_some_and(|s| s.done) || self.sizing.borrow()[slot] == path {
+            return;
+        }
+        self.stop_sizing(slot);
+        self.sizing.borrow_mut()[slot] = path.into();
+        measure(self.tx.clone(), path.into(), self.size_key[slot].load(SeqCst), self.size_key[slot].clone());
+    }
+    /// Drives that sleep or are offline can take seconds to answer, so never ask while drawing.
+    fn space_of(&self, path: &str) -> Option<(u64, u64)> {
+        if self.asked.borrow_mut().insert(format!("space:{path}")) {
+            shell::load_space(self.tx.clone(), path.into());
+        }
+        self.space.get(path).copied()
+    }
+
+    // ---------- hover text ----------
+
+    pub fn draw_tip(&self, text: &str, w: f32, h: f32) {
+        self.g.fill(r(0.0, 0.0, w + 2.0, h + 2.0), self.pal.menu);
+        self.g.text(text, F::L12W, r(9.0, 6.0, w - 16.0, h), self.pal.text);
+    }
+    /// The full name, when the view has to cut it off.
+    pub fn cut_name(&self, t: &Tab, i: usize) -> Option<String> {
+        let s = String::from_utf16_lossy(self.shown_name(t, i));
+        let room = match t.view {
+            _ if self.is_home() => return None,
+            View::Details => self.cols[0] - 20.0,
+            View::XL | View::L | View::M => return (self.g.measure(&s, F::L12W, self.lay().pitch(0).0 - 12.0).1 > 34.0).then_some(s),
+            _ => self.lay().rect(0, 0.0).w - 30.0,
+        };
+        (self.g.width(&s, F::N12) > room).then_some(s)
+    }
+    /// Hover text for buttons, worded like Explorer's.
+    pub fn hint(&self, h: &Hit) -> Option<String> {
+        let t = self.tab();
+        let to = |l: Option<&String>| l.map_or(String::new(), |l| format!(" to {}", self.title(l)));
+        Some(match h {
+            Hit::NewTab => "Add new tab (Ctrl+T)".into(),
+            Hit::TabClose(_) => "Close tab (Ctrl+W)".into(),
+            Hit::Tab(i) => {
+                let l = &self.tabs.get(*i)?.loc;
+                if l.starts_with("::") { self.title(l) } else { l.clone() }
+            }
+            Hit::Min => "Minimize".into(),
+            Hit::Max => if self.maxed { "Restore Down" } else { "Maximize" }.into(),
+            Hit::Close => "Close".into(),
+            Hit::Search | Hit::SearchGo => "Search (Ctrl+F)".into(),
+            Hit::Cmd(c) => match c {
+                Cmd::Back => format!("Back{} (Alt+Left Arrow)", to(t.back.last())),
+                Cmd::Forward => format!("Forward{} (Alt+Right Arrow)", to(t.fwd.last())),
+                Cmd::Up => format!("Up{} (Alt+Up Arrow)", to(crate::parent(&t.loc).as_ref())),
+                Cmd::Refresh => format!("Refresh {} (F5)", self.title(&t.loc)),
+                Cmd::MenuNew => "Create a new item in this folder".into(),
+                Cmd::Cut => "Cut (Ctrl+X)".into(),
+                Cmd::Copy => "Copy (Ctrl+C)".into(),
+                Cmd::Paste => "Paste (Ctrl+V)".into(),
+                Cmd::Rename => "Rename (F2)".into(),
+                Cmd::Share => "Share the selected files".into(),
+                Cmd::Delete => "Delete (Del)".into(),
+                Cmd::MenuSort => "Sort and group options".into(),
+                Cmd::MenuView => "Layout and view options".into(),
+                Cmd::MenuMore => "See more".into(),
+                Cmd::DetailsPane => "Show or hide the details pane (Alt+P)".into(),
+                Cmd::View(View::Details) => "Displays information about each item in the window. (Ctrl+Shift+6)".into(),
+                Cmd::View(_) => "Display items by using large thumbnails. (Ctrl+Shift+2)".into(),
+                _ => return None,
+            },
+            Hit::Nav(i) => {
+                let n = self.nav.get(*i)?;
+                if n.path.starts_with("::") { n.name.clone() } else { format!("{}\n{}", n.name, n.path) }
+            }
+            Hit::Job(k, a) => match a {
+                Act::Pause => if self.jobs.get(*k)?.job.paused() { "Resume" } else { "Pause" }.into(),
+                Act::Cancel => "Cancel".into(),
+                Act::Retry => "Try again with the Windows copy engine, which can ask for administrator permission".into(),
+                Act::Say(Clash::Both) => "Add a number to the names of the new files".into(),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    // ---------- copy and move panels ----------
+
+    fn draw_jobs(&self) {
+        let mut y = self.h - STATUS - 12.0;
+        for (k, v) in self.jobs.iter().enumerate().filter(|j| j.1.show > 0.0) {
+            let h = match v.st.phase {
+                Phase::Run => 164.0,
+                Phase::Ask => 116.0,
+                Phase::Done if v.st.failed > 0 => 136.0,
+                Phase::Done => 78.0,
+            };
+            y -= h;
+            if y < TOP {
+                break;
+            }
+            let slide = (1.0 - v.show).powi(3) * 40.0;
+            self.draw_job(k, v, r(self.w - 376.0, y + slide, 360.0, h));
+            y -= 10.0;
+        }
+    }
+    fn draw_job(&self, k: usize, v: &JobView, q: R) {
+        let (g, p, j) = (&self.g, self.pal, &v.job);
+        for (d, a) in [(5.0, 0x0a), (3.0, 0x12), (1.5, 0x1c)] {
+            g.round(r(q.x - d, q.y - d + 2.0, q.w + 2.0 * d, q.h + 2.0 * d), 8.0 + d, a << 24);
+        }
+        g.round(q, 8.0, p.menu);
+        g.frame(q, 8.0, p.menu_line);
+        self.zone(q, Hit::Job(k, Act::Body));
+        let (x, w) = (q.x + 16.0, q.w - 32.0);
+        let close = if v.st.phase == Phase::Done { Act::Close } else { Act::Cancel };
+        let small = |n: f32, act: Act, ic: u16| {
+            let b = r(q.right() - 12.0 - 28.0 * n, q.y + 10.0, 28.0, 28.0);
+            self.button(b, 4.0, Hit::Job(k, act), true);
+            g.glyph(ic, F::G12, b.x + 14.0, b.y + 14.0, p.text);
+        };
+        small(1.0, close, 0xe711);
+        let count = |n: u64| format!("{} item{}", group(n), if n == 1 { "" } else { "s" });
+        let n = j.count.load(SeqCst).max(j.items as u64);
+        let to = self.title(&j.to);
+        let title = |s: &str, room: f32| g.text(s, F::T14B, r(x, q.y + 12.0, w - room, 24.0), p.text);
+        let buttons = |v: &[(&str, Act)]| {
+            let mut bx = x;
+            for (i, (s, act)) in v.iter().enumerate() {
+                let bw = g.width(s, F::T12) + 28.0;
+                let (b, h) = (r(bx, q.bottom() - 44.0, bw, 30.0), Hit::Job(k, *act));
+                g.round(b, 4.0, if i == 0 { self.accent } else { p.nav_sel });
+                self.button(b, 4.0, h, true);
+                g.text(s, F::T12, r(b.x + 14.0, b.y, bw, b.h), if i == 0 { p.on_accent } else { p.text });
+                bx += bw + 8.0;
+            }
+        };
+        let (bytes, total) = (j.bytes.load(SeqCst), j.total.load(SeqCst));
+        match v.st.phase {
+            Phase::Run => {
+                small(2.0, Act::Pause, if j.paused() { 0xe768 } else { 0xe769 });
+                title(&format!("{} {} to {to}", if j.mv { "Moving" } else { "Copying" }, count(n)), 60.0);
+                g.text(&v.st.now, F::T12, r(x, q.y + 34.0, w, 18.0), p.sub);
+                // Speed over progress: the filled part is what is done.
+                let b = r(x, q.y + 60.0, w, 52.0);
+                let c = if j.paused() { p.off } else { self.accent };
+                g.fill(b, p.nav_sel);
+                g.fill(r(b.x, b.y, b.w * v.part, b.h), fade(c, 0.25));
+                let top = v.hist.iter().fold(1.0f32, |a, &b| a.max(b)) * 1.25;
+                let cw = b.w / GRAPH as f32;
+                let cols = (v.part * GRAPH as f32).ceil() as usize;
+                for (i, s) in v.hist.iter().take(cols).enumerate() {
+                    let ch = s / top * b.h;
+                    let cx = b.x + i as f32 * cw;
+                    let cw = cw.min(b.x + b.w * v.part - cx);
+                    g.fill(r(cx, b.bottom() - ch, cw, ch), fade(c, 0.45));
+                    g.fill(r(cx, b.bottom() - ch, cw, 1.6), c);
+                }
+                let left = if v.pace > 0.0 { (1.0 - v.part) / v.pace } else { f32::MAX };
+                let speed = if j.paused() { "Paused".into() } else { format!("{}/s", shell::size_short(v.rate as u64)) };
+                let row = |y: f32, a: &str, b: &str, c: u32| {
+                    g.text(a, F::T12, r(x, y, w, 18.0), c);
+                    let bw = g.width(b, F::T12);
+                    g.text(b, F::T12, r(x + w - bw, y, bw + 2.0, 18.0), c);
+                };
+                row(q.y + 118.0, &speed, &if j.paused() { String::new() } else { time_left(left) }, p.text);
+                row(q.y + 137.0, &format!("{} of {}", shell::size_short(bytes), shell::size_short(total)), &format!("{} of {}", group(j.files.load(SeqCst)), count(n)), p.sub);
+            }
+            Phase::Ask => {
+                let c = v.st.clashes as u64;
+                title(&format!("{} already in {to}", if c == 1 { "1 file is".into() } else { format!("{} files are", group(c)) }), 32.0);
+                g.text(&if c == 1 { v.st.first_clash.clone() } else { "Everything else is done.".into() }, F::T12, r(x, q.y + 38.0, w, 18.0), p.sub);
+                buttons(&[("Replace", Act::Say(Clash::Replace)), ("Skip", Act::Say(Clash::Skip)), ("Keep both", Act::Say(Clash::Both))]);
+            }
+            Phase::Done if v.st.failed > 0 => {
+                title(&format!("{} could not be {}", count(v.st.failed as u64), if j.mv { "moved" } else { "copied" }), 32.0);
+                g.text(&v.st.first_failed, F::L12W, r(x, q.y + 40.0, w, 34.0), p.sub);
+                buttons(&[("Try with Windows", Act::Retry), ("Close", Act::Close)]);
+            }
+            Phase::Done => {
+                title(&format!("{} {} to {to}", if j.mv { "Moved" } else { "Copied" }, count(n)), 32.0);
+                let s = v.st.secs.max(0.001);
+                g.text(&format!("{} in {}", shell::size_short(total), if s < 60.0 { format!("{s:.1} seconds") } else { format!("{} min {} s", s as u64 / 60, s as u64 % 60) }), F::T12, r(x, q.y + 40.0, w, 18.0), p.sub);
+                if v.undo_at > 0 {
+                    let b = r(q.right() - 72.0, q.y + 38.0, 56.0, 26.0);
+                    g.round(b, 4.0, p.nav_sel);
+                    self.button(b, 4.0, Hit::Job(k, Act::Undo), true);
+                    g.text("Undo", F::T12, r(b.x + 14.0, b.y, 40.0, b.h), p.text);
+                }
+            }
+        }
     }
     fn picked_size(&self) -> u64 {
         let t = self.tab();
@@ -1415,5 +1623,37 @@ impl App {
             }
             self.zone(b, h);
         }
+    }
+}
+
+pub fn size_text(s: &Size) -> String {
+    format!("{}{}", shell::size_short(s.bytes), if s.done { "" } else { " and counting" })
+}
+pub fn contents_text(s: &Size) -> String {
+    let n = |n: u64, w: &str| format!("{} {w}{}", group(n), if n == 1 { "" } else { "s" });
+    format!("{}, {}", n(s.files, "file"), n(s.dirs, "folder"))
+}
+/// 1234567 -> 1,234,567
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    s.char_indices().flat_map(|(i, c)| (i > 0 && (s.len() - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect()
+}
+fn time_left(secs: f32) -> String {
+    match secs {
+        s if s < 5.0 => "A few seconds left".into(),
+        s if s < 60.0 => format!("About {} seconds left", (s / 5.0).ceil() as u32 * 5),
+        s if s < 90.0 => "About a minute left".into(),
+        s if s < 3600.0 => format!("About {} minutes left", (s / 60.0).round()),
+        s if s < 360000.0 => format!("About {} hours {} minutes left", s as u32 / 3600, s as u32 % 3600 / 60),
+        _ => "Calculating...".into(),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wording() {
+        assert_eq!([0, 999, 1000, 1234567].map(group), ["0", "999", "1,000", "1,234,567"]);
+        assert_eq!([3.0, 12.0, 70.0, 150.0, 7300.0].map(time_left), ["A few seconds left", "About 15 seconds left", "About a minute left", "About 3 minutes left", "About 2 hours 1 minutes left"]);
     }
 }
